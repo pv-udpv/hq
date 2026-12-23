@@ -30,9 +30,14 @@ env:
   RUST_TOOLCHAIN: "1.98.1"
   BUN_VERSION: "1.3.14"
 
-# Linux binaries are built on ubuntu-22.04 images so they only need glibc 2.35 and
-# run on Ubuntu 22.04 hosts and newer. A newer runner image links against a newer
-# glibc and the updater refuses it on older hosts (its pre-swap `--version` check fails).
+# Linux binaries are built with a glibc 2.35 floor (Ubuntu 22.04) so they run on
+# Ubuntu 22.04 hosts and newer. The self-hosted release runner for linux-x86_64
+# must provide that glibc floor; a newer glibc makes the updater refuse older
+# hosts (its pre-swap `--version` check fails).
+#
+# Self-hosted jobs use the isolated `hq-release` runner from
+# deploy/runner/RUNBOOK.md. Android packaging stays on GitHub-hosted runners
+# because it needs the hosted Android SDK/JDK image.
 
 # Jobs that run repository build code (`test`, the `build` legs, `web`,
 # `android-hq`) never see the signing key: they have no environment and no
@@ -55,7 +60,7 @@ jobs:
   test:
     name: Test
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 120
     permissions:
       contents: read # checkout only
@@ -102,7 +107,7 @@ jobs:
   version:
     name: Compute version
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 15
     permissions:
       contents: read # checkout only
@@ -134,8 +139,9 @@ jobs:
 
   # One leg per platform. A leg runs repository build code, so it has no
   # secrets and no environment; the signing key lives only in `sign`.
-  # linux-x86_64 stays on ubuntu-22.04 (glibc 2.35 floor) and its artifact name
-  # is frozen: updaters released before multi-platform builds look for it by name.
+  # linux-x86_64 runs on the Ubuntu 22.04 (glibc 2.35 floor) self-hosted release
+  # runner and its artifact name is frozen: updaters released before multi-platform
+  # builds look for it by name.
   build:
     name: Build ${{ matrix.platform }}
     if: github.ref == 'refs/heads/main'
@@ -164,7 +170,7 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
-            runner: ubuntu-22.04
+            runner: [self-hosted, linux, hq-release]
             workspaces: ". -> target"
           - platform: linux-aarch64
             runner: ubuntu-22.04-arm
@@ -339,7 +345,7 @@ jobs:
     name: Build web
     needs: version
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 30
     permissions:
       contents: read # checkout, and the release tags
@@ -411,7 +417,7 @@ jobs:
     # GitHub never gave a runner and refuses everything else.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.version.result == 'success' && needs.web.result == 'success' }}
     needs: [version, build, web]
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 30
     permissions:
       contents: read # checkout only
@@ -551,7 +557,7 @@ jobs:
     # check of its own is skipped when any job above it, not only the ones it names, is red. So this
     # asks for the three results it needs and nothing else.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.version.result == 'success' && needs.package.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 30
     environment: release
     permissions:
@@ -895,7 +901,7 @@ jobs:
     # The app is described together with the Mac `hq` from the release manifest, so a release without
     # that build has nothing to describe: skipped, not failed, and `completeness` names it.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.version.result == 'success' && needs.sign.result == 'success' && needs.build.outputs.app_result_darwin_aarch64 != '' && contains(needs.package.outputs.platforms, 'darwin-aarch64') }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 20
     environment: release
     permissions:
@@ -975,7 +981,7 @@ jobs:
     name: Mac app (sign and publish Intel)
     needs: [version, package, sign, build]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.version.result == 'success' && needs.sign.result == 'success' && needs.build.outputs.app_result_darwin_x86_64 != '' && contains(needs.package.outputs.platforms, 'darwin-x86_64') }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 20
     environment: release
     permissions:
@@ -999,7 +1005,7 @@ jobs:
     name: Say what the release lacks
     needs: [version, sign, android-publish, desktop-publish, desktop-publish-intel]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.version.result == 'success' && needs.sign.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hq-release]
     timeout-minutes: 10
     permissions:
       contents: write # edit the release notes
