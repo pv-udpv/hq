@@ -31,9 +31,10 @@ env:
   BUN_VERSION: "1.3.14"
 
 # Linux binaries are built with a glibc 2.35 floor (Ubuntu 22.04) so they run on
-# Ubuntu 22.04 hosts and newer. The self-hosted release runner for linux-x86_64
-# must provide that glibc floor; a newer glibc makes the updater refuse older
-# hosts (its pre-swap `--version` check fails).
+# Ubuntu 22.04 hosts and newer. A newer glibc makes the updater refuse older
+# hosts (its pre-swap `--version` check fails), so the linux-x86_64 leg builds
+# inside a pinned Ubuntu 22.04 container even when the self-hosted runner image
+# is Ubuntu 24.04.
 #
 # Self-hosted jobs use the isolated `hq-release` runner from
 # deploy/runner/RUNBOOK.md. Android packaging stays on GitHub-hosted runners
@@ -139,9 +140,9 @@ jobs:
 
   # One leg per platform. A leg runs repository build code, so it has no
   # secrets and no environment; the signing key lives only in `sign`.
-  # linux-x86_64 runs on the Ubuntu 22.04 (glibc 2.35 floor) self-hosted release
-  # runner and its artifact name is frozen: updaters released before multi-platform
-  # builds look for it by name.
+  # linux-x86_64 runs on the self-hosted hq-release runner inside a pinned Ubuntu
+  # 22.04 container (glibc 2.35 floor) and its artifact name is frozen: updaters
+  # released before multi-platform builds look for it by name.
   build:
     name: Build ${{ matrix.platform }}
     if: github.ref == 'refs/heads/main'
@@ -196,20 +197,23 @@ jobs:
           persist-credentials: false
 
       - name: Install system dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.platform != 'linux-x86_64'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config perl libssl-dev
 
       - name: Install Rust toolchain
+        if: matrix.platform != 'linux-x86_64'
         run: |
           bash scripts/ci/install-rust.sh "$RUST_TOOLCHAIN"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.platform != 'linux-x86_64'
         with:
           prefix-key: release-build-${{ matrix.platform }}
           workspaces: ${{ matrix.workspaces }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build hq
+        if: matrix.platform != 'linux-x86_64'
         env:
           HQ_GIT_SHA: ${{ github.sha }}
           HQ_BUILD_VERSION: ${{ needs.version.outputs.version }}
@@ -227,6 +231,61 @@ jobs:
           else
             cargo build --release --locked -p hq-cli
           fi
+
+      - name: Build hq in Ubuntu 22.04 container
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          HQ_GIT_SHA: ${{ github.sha }}
+          HQ_BUILD_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f"
+          name="hq-linux-x86_64-build-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          cargo_volume="hq-release-linux-x86_64-cargo"
+          rustup_volume="hq-release-linux-x86_64-rustup"
+          target_volume="hq-release-linux-x86_64-target"
+          cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker pull "$image"
+          docker run -d --name "$name" \
+            --user 0:0 \
+            --cpus=4 --memory=8g --memory-swap=8g \
+            -e HOME=/root \
+            -e CARGO_BUILD_JOBS=4 \
+            -e CARGO_HOME=/root/.cargo \
+            -e RUSTUP_HOME=/root/.rustup \
+            -e CARGO_TARGET_DIR=/target \
+            -e "RUST_TOOLCHAIN=$RUST_TOOLCHAIN" \
+            -e "HQ_GIT_SHA=$HQ_GIT_SHA" \
+            -e "HQ_BUILD_VERSION=$HQ_BUILD_VERSION" \
+            -v "$cargo_volume:/root/.cargo" \
+            -v "$rustup_volume:/root/.rustup" \
+            -v "$target_volume:/target" \
+            "$image" sh -c 'mkdir -p /src && exec tail -f /dev/null'
+          mkdir -p "$GITHUB_WORKSPACE/target/release"
+          tar --exclude=./target -C "$GITHUB_WORKSPACE" -cf - . | docker exec -i "$name" tar -C /src -xf -
+          docker exec "$name" bash -euo pipefail -c '
+            cd /src
+            export DEBIAN_FRONTEND=noninteractive
+            export PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            apt-get update
+            apt-get install -y --no-install-recommends build-essential pkg-config perl libssl-dev ca-certificates git curl
+            git config --global --add safe.directory /src
+            . /etc/os-release
+            echo "Building hq for linux-x86_64 inside ${PRETTY_NAME}; $(ldd --version | head -1)"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --no-modify-path
+            fi
+            bash scripts/ci/install-rust.sh "$RUST_TOOLCHAIN"
+            SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+            export SOURCE_DATE_EPOCH
+            HQ_UPDATE_PUBKEY=$(sed -n 2p release/minisign.pub)
+            export HQ_UPDATE_PUBKEY
+            cargo build --release --locked -p hq-cli
+            /target/release/hq --version
+            bash scripts/ci/startup-smoke.sh /target/release/hq
+          '
+          docker cp "$name:/target/release/hq" "$GITHUB_WORKSPACE/target/release/hq"
 
       - name: Check the binary reports its identity
         env:
